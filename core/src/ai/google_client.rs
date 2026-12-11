@@ -1,12 +1,27 @@
 use crate::models::common::ai::GoogleModel;
 use anyhow::{anyhow, Context, Result};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tracing::{info, warn};
 
 // Using v1beta for access to latest models (Gemini 3).
 // Note: Response structure may change without notice.
 const GOOGLE_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models/";
+
+// Without a timeout a stalled Gemini call hangs the user request forever with nothing in the logs.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_ATTEMPTS: u32 = 2;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+fn build_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("Failed to build HTTP client for Google Gemini API")
+}
 
 #[derive(Clone)]
 pub struct GoogleClient {
@@ -82,7 +97,7 @@ impl GoogleClient {
             .context("GOOGLE_API_KEY environment variable not set")?;
 
         Ok(Self {
-            client: Client::new(),
+            client: build_http_client(),
             api_key,
         })
     }
@@ -90,7 +105,7 @@ impl GoogleClient {
     /// Create a new GoogleClient with explicit API key
     pub fn with_api_key(api_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_http_client(),
             api_key,
         }
     }
@@ -178,28 +193,12 @@ impl GoogleClient {
             model.as_str()
         );
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&request_body)
-            .send()
-            .await
-            .context("Failed to send request to Google Gemini API")?;
+        let body = serde_json::to_vec(&request_body)
+            .context("Failed to serialize Google Gemini API request")?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Google Gemini API error ({}): {}",
-                status,
-                error_text
-            ));
-        }
+        let raw_response = self.send_with_retry(&url, body, model).await?;
 
-        let response_body: GoogleResponse = response
-            .json()
-            .await
+        let response_body: GoogleResponse = serde_json::from_str(&raw_response)
             .context("Failed to parse Google Gemini API response")?;
 
         if let Some(error) = response_body.error {
@@ -232,5 +231,72 @@ impl GoogleClient {
         }
 
         Ok(text)
+    }
+
+    async fn send_with_retry(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+        model: &GoogleModel,
+    ) -> Result<String> {
+        let mut attempt = 1;
+        loop {
+            match self.try_send(url, body.clone()).await {
+                Ok(text) => return Ok(text),
+                Err((err, retryable)) if retryable && attempt < MAX_ATTEMPTS => {
+                    warn!(
+                        "Google Gemini API request failed (attempt {}/{}), model: {}: {:#}. Retrying",
+                        attempt,
+                        MAX_ATTEMPTS,
+                        model.as_str(),
+                        err
+                    );
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    attempt += 1;
+                }
+                Err((err, _)) => return Err(err),
+            }
+        }
+    }
+
+    /// Returns the raw response body, or the error with a flag telling whether a retry may help.
+    /// Billing and auth errors (402/403) and bad requests are not retried.
+    async fn try_send(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+    ) -> std::result::Result<String, (anyhow::Error, bool)> {
+        let response = self
+            .client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                let retryable = e.is_timeout() || e.is_connect() || e.is_request();
+                (
+                    anyhow::Error::new(e).context("Failed to send request to Google Gemini API"),
+                    retryable,
+                )
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            let retryable = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+            return Err((
+                anyhow!("Google Gemini API error ({}): {}", status, error_text),
+                retryable,
+            ));
+        }
+
+        response.text().await.map_err(|e| {
+            let retryable = e.is_timeout();
+            (
+                anyhow::Error::new(e).context("Failed to read Google Gemini API response body"),
+                retryable,
+            )
+        })
     }
 }
