@@ -5,9 +5,9 @@ use strum_macros::Display;
 
 #[derive(Debug, Display, Clone, Copy)]
 pub enum OpenAIModel {
-    GPT5hr,           // gpt-5.4 (high reasoning)
-    GPT5mr,            // gpt-5.4 (medium reasoning)
-    GPT5lr,          // gpt-5.4 (low reasoning)
+    GPT5hr,           // gpt-6.2-sol (high reasoning)
+    GPT5mr,            // gpt-6.2-sol (medium reasoning)
+    GPT5lr,          // gpt-6.2-sol (low reasoning)
     Embedding3Large, // OpenAI embedding generative model
     TTS,             // TTS model
 }
@@ -15,7 +15,7 @@ pub enum OpenAIModel {
 impl OpenAIModel {
     pub fn as_str(&self) -> &'static str {
         match self {
-            OpenAIModel::GPT5hr | OpenAIModel::GPT5mr |OpenAIModel::GPT5lr => "gpt-5.4",
+            OpenAIModel::GPT5hr | OpenAIModel::GPT5mr |OpenAIModel::GPT5lr => "gpt-6.2-sol",
             OpenAIModel::Embedding3Large => "text-embedding-3-large",
             OpenAIModel::TTS => "gpt-4o-mini-tts",
         }
