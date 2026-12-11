@@ -58,3 +58,14 @@ pub async fn start_server(server_app_state: Arc<ServerAppState>, app: Router) ->
 pub async fn handler_404() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "Not Found")
 }
+
+/// Turns a channel of byte chunks into a streaming HTTP response body.
+/// The body ends when every sender is dropped.
+pub fn channel_body(rx: tokio::sync::mpsc::Receiver<axum::body::Bytes>) -> axum::body::Body {
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<_, std::convert::Infallible>(chunk), rx))
+    });
+    axum::body::Body::from_stream(stream)
+}

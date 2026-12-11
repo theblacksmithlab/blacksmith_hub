@@ -1,11 +1,9 @@
 use anyhow::Result;
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures::stream;
-use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -24,6 +22,7 @@ use blacksmith_core::models::common::link_variant::LinkVariant;
 use blacksmith_core::models::common::system_roles::{AppsSystemRoles, BlacksmithLabRoleType, W3ARoleType};
 use blacksmith_core::state::blacksmith_web::app_state::BlacksmithWebAppState;
 use blacksmith_core::utils::common::get_system_role_or_fallback;
+use blacksmith_core::utils::server::server::channel_body;
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
@@ -115,18 +114,12 @@ pub(crate) async fn handle_blacksmith_web_user_request(
         }
     });
 
-    let body_stream = stream::unfold(rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|chunk| (Ok::<Bytes, Infallible>(chunk), rx))
-    });
-
     match Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-cache")
         // Tells nginx not to buffer, so keepalive bytes reach the client right away
         .header("X-Accel-Buffering", "no")
-        .body(Body::from_stream(body_stream))
+        .body(channel_body(rx))
     {
         Ok(response) => response,
         Err(e) => {
