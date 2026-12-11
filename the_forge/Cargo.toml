@@ -25,5 +25,6 @@ chrono.workspace = true
 reqwest.workspace = true
 md-5.workspace = true
 serde.workspace = true
+futures.workspace = true
 
 blacksmith_core = { package = "core", path = "../core" }

@@ -1,6 +1,13 @@
 use anyhow::Result;
+use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures::stream;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::mpsc;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use blacksmith_core::ai::common::openai::raw_openai_processing;
 use blacksmith_core::ai::common::voice_processing::openai_base_tts;
@@ -28,10 +35,15 @@ use tracing::log::info;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+// Client-side VPNs and proxies drop HTTP connections that stay silent for ~30s, while LLM
+// processing often takes longer. Leading whitespace is valid JSON, so the frontend's
+// response.json() still parses the body unchanged.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
 pub(crate) async fn handle_blacksmith_web_user_request(
     State(blacksmith_web_app_state): State<Arc<BlacksmithWebAppState>>,
     Json(request): Json<BlacksmithWebUserRequest>,
-) -> Json<BlacksmithWebServerResponse> {
+) -> Response {
     let app_name = match AppName::from_str(&request.app_name) {
         Ok(app) => app,
         Err(_) => {
@@ -49,31 +61,79 @@ pub(crate) async fn handle_blacksmith_web_user_request(
         app_name, link_variant, user_id, request_text
     );
 
-    let (response, extra_data) = default_message_handler(
-        &request_text,
-        blacksmith_web_app_state,
-        &user_id,
-        &app_name,
-        link_variant,
-    )
-    .await;
+    let (tx, rx) = mpsc::channel::<Bytes>(8);
 
-    info!(
-        "\n==============================================================================\n\n\
-    User query: {}\n\n\
-    ------------------------------\n\n\
-    Response: {}\n\
-    ==============================================================================",
-        request_text, response
-    );
+    // Processing runs in its own task so it finishes (and lands in chat history)
+    // even if the client disconnects mid-way.
+    tokio::spawn(async move {
+        let processing = default_message_handler(
+            &request_text,
+            blacksmith_web_app_state,
+            &user_id,
+            &app_name,
+            link_variant,
+        );
+        tokio::pin!(processing);
 
-    // NEW: extra_data is now HashMap<String, String> directly from RAG system
-    let extra_data_map = extra_data;
+        let _ = tx.try_send(Bytes::from_static(b" "));
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.tick().await;
 
-    Json(BlacksmithWebServerResponse {
-        text: response,
-        extra_data_parsed: extra_data_map,
-    })
+        let (response, extra_data) = loop {
+            tokio::select! {
+                result = &mut processing => break result,
+                _ = keepalive.tick() => {
+                    let _ = tx.try_send(Bytes::from_static(b" "));
+                }
+            }
+        };
+
+        info!(
+            "\n==============================================================================\n\n\
+        User query: {}\n\n\
+        ------------------------------\n\n\
+        Response: {}\n\
+        ==============================================================================",
+            request_text, response
+        );
+
+        let body = BlacksmithWebServerResponse {
+            text: response,
+            extra_data_parsed: extra_data,
+        };
+
+        match serde_json::to_vec(&body) {
+            Ok(json) => {
+                if tx.send(Bytes::from(json)).await.is_err() {
+                    warn!(
+                        "Client disconnected before receiving the response, user: {}",
+                        user_id
+                    );
+                }
+            }
+            Err(e) => error!("Failed to serialize Blacksmith Web response: {}", e),
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<Bytes, Infallible>(chunk), rx))
+    });
+
+    match Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-cache")
+        // Tells nginx not to buffer, so keepalive bytes reach the client right away
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from_stream(body_stream))
+    {
+        Ok(response) => response,
+        Err(e) => {
+            error!("Failed to build streaming response: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 pub(crate) async fn handle_blacksmith_web_chat_fetch(
